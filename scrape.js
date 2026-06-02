@@ -1089,16 +1089,24 @@ async function collectReviewsWithRetry(page, options, cutoffDate) {
 
 async function closeBrowserSession(browserSession, timeoutMs = 10000) {
   let timeout;
+  let timedOut = false;
   try {
     await Promise.race([
       browserSession.close(),
       new Promise((resolve) => {
-        timeout = setTimeout(resolve, timeoutMs);
+        timeout = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs);
       }),
     ]);
   } finally {
     if (timeout) {
       clearTimeout(timeout);
+    }
+
+    if (timedOut) {
+      console.warn(`Browser session close timed out after ${timeoutMs}ms; exiting anyway.`);
     }
   }
 }
@@ -1305,10 +1313,14 @@ async function main() {
 }
 
 if (require.main === module) {
-  main().catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
+  main()
+    .then(() => {
+      process.exit(0);
+    })
+    .catch((error) => {
+      console.error(error);
+      process.exit(1);
+    });
 }
 
 module.exports = {
