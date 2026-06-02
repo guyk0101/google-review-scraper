@@ -141,6 +141,17 @@ Tools:
 
 The MCP tools always use the recent-months window, so `months` is the only time-range control. The default is `months: 8` and `maxScrolls: 120`. Large places can take several minutes in the background.
 
+Recommended client flow:
+
+1. Get or follow the `google_maps_review_analysis_zh_tw` prompt. If the client cannot list MCP prompts, call `get_google_maps_review_analysis_prompt`.
+2. Call `start_google_reviews_scrape` once with the Google Maps URL. Use `months: 8` unless the user asks for a different window.
+3. Wait 10 seconds, then call `get_google_reviews_scrape_status` with the same `jobId`.
+4. Keep polling `get_google_reviews_scrape_status` every 10 seconds while `status` is `queued` or `running`. Do not start another job for the same URL.
+5. When `status` is `done`, call `get_google_reviews_batch` instead of the full-result tool for medium or large places.
+6. Read batches with `order: "oldest-first"` and `batchSize: 200`. Summarize each older batch internally, keep important evidence, then merge those notes with newer batches for the final report.
+
+Use `get_google_reviews_scrape_result` only for small review sets. Returning the full JSON for hundreds of reviews can cause MCP/client timeouts or oversized responses.
+
 Authentication:
 
 - Preferred: send `Authorization: Bearer <MCP_SHARED_SECRET>` to `/mcp`.
@@ -165,6 +176,85 @@ tailscale funnel --bg --https=443 http://127.0.0.1:8787
 ```
 
 Use the resulting Funnel URL as the MCP server URL. Prefer the bearer-token form if the client supports it; otherwise use the long secret path form only for private testing.
+
+### ChatGPT MCP Setup
+
+For this deployment, configure ChatGPT with:
+
+```text
+Name: Google Reviews Scraper
+URL: https://imac.tail716865.ts.net/mcp
+Authentication: Bearer token
+Token: <MCP_SHARED_SECRET>
+```
+
+Do not put the real token in this README or in git history.
+
+### macOS LaunchAgent Deployment
+
+The current macOS setup runs the MCP server with launchd:
+
+```text
+Label: com.guyk.google-review-scraper-mcp
+Runtime directory: /Users/guyk/.local/google-review-scraper-mcp
+LaunchAgent: /Users/guyk/Library/LaunchAgents/com.guyk.google-review-scraper-mcp.plist
+Local MCP URL: http://127.0.0.1:8787/mcp
+Public Funnel URL: https://imac.tail716865.ts.net/mcp
+Persistent Chrome profile: /Users/guyk/.local/google-review-scraper-mcp/chrome-profile
+Job cache: /Users/guyk/.local/google-review-scraper-mcp/mcp-jobs
+Logs: /Users/guyk/.local/google-review-scraper-mcp/logs
+```
+
+Install or refresh the runtime copy after changing the repo:
+
+```bash
+rsync -a --delete \
+  --exclude node_modules \
+  --exclude chrome-profile \
+  --exclude mcp-jobs \
+  --exclude logs \
+  ./ /Users/guyk/.local/google-review-scraper-mcp/
+
+cd /Users/guyk/.local/google-review-scraper-mcp
+npm install --omit=dev
+launchctl kickstart -k gui/$(id -u)/com.guyk.google-review-scraper-mcp
+```
+
+Check whether the MCP server is alive:
+
+```bash
+curl -sS http://127.0.0.1:8787/
+```
+
+Restart it:
+
+```bash
+launchctl kickstart -k gui/$(id -u)/com.guyk.google-review-scraper-mcp
+```
+
+Watch logs:
+
+```bash
+tail -f /Users/guyk/.local/google-review-scraper-mcp/logs/mcp-launchd.out.log
+tail -f /Users/guyk/.local/google-review-scraper-mcp/logs/mcp-launchd.err.log
+```
+
+Clear completed/old job cache without deleting the browser session:
+
+```bash
+rm -rf /Users/guyk/.local/google-review-scraper-mcp/mcp-jobs/*
+```
+
+Do not delete `chrome-profile` during normal maintenance. It stores the warmed browser session that helps Google Maps show reviews consistently. Deleting it can cause Google Maps to limit review content until the profile is warmed up again with a normal visible browser session.
+
+### MCP Troubleshooting
+
+- `502 upstream error`: the MCP process is not reachable through Funnel or crashed during startup. Check launchd status/logs, then restart the LaunchAgent.
+- `504 upstream request timeout`: the request took too long through the client/proxy. Use `start_google_reviews_scrape`, poll with `get_google_reviews_scrape_status`, then retrieve data with `get_google_reviews_batch`.
+- Long `queued` status: another scrape is already running. The server runs one scrape at a time to avoid Chrome profile contention.
+- Long `running` status: the scraper is still scrolling Google Maps. Large places can take 5 minutes or more, especially near `maxScrolls: 120`.
+- `Google Maps is limiting review content`: the Chrome profile/session is being limited by Google Maps. Run once with a visible browser and the same profile, sign in or interact normally if needed, then retry.
+- Large token/tool output: do not call `list_resources` for this server unless needed, and avoid `get_google_reviews_scrape_result` for large places. Use the status and batch tools.
 
 ## Completeness Check
 
