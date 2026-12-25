@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs inside the "login" container: shows a normal Chromium window over noVNC
-# so the owner can sign in to Google. Ends when the browser is closed.
+# Runs inside the container: shows a normal Chromium window over noVNC so the
+# owner can sign in to Google. Ends when the browser is closed.
 set -euo pipefail
 
 export DISPLAY=:99
@@ -8,8 +8,12 @@ SCREEN=1280x900
 chromium_path="$(node -p 'require("playwright").chromium.executablePath()')"
 
 # The scraper and this browser must never use the profile at the same time.
-# cloud/login.sh stops the scraper first, so any lock left here is stale.
-rm -f "$PROFILE_DIR"/Singleton{Lock,Cookie,Socket}
+# The calling script makes sure of that, so any lock left here is stale.
+mkdir -p "$PROFILE_DIR"
+rm -f "$PROFILE_DIR"/Singleton{Lock,Cookie,Socket} /tmp/.X99-lock /tmp/.X11-unix/X99
+# Do not reopen tabs from the last check, so closing one tab ends the login.
+rm -rf "$PROFILE_DIR/Default/Sessions"
+trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
 
 umask 077
 password="$(node -p 'require("crypto").randomBytes(4).toString("hex")')"
@@ -43,13 +47,14 @@ close_browser() {
 }
 trap close_browser INT TERM
 
+base_url="${LOGIN_BASE_URL:-https://${PUBLIC_HOST:-localhost}:8443}"
 cat <<MSG
 
-  Open:     https://${PUBLIC_HOST}:8443/vnc.html?autoconnect=true&resize=scale
-            (only devices signed in to your Tailscale network can reach it)
-  Password: ${password}
+  請打開這個網址登入 Google(只有你自己連得到):
+  ${base_url}/vnc.html?autoconnect=true&resize=scale#password=${password}
 
-  Sign in to Google, then close the browser window (or press Ctrl+C here).
+  登入後,關掉畫面裡的瀏覽器分頁,就會自動繼續。
+  手機要打字時,點左側小箭頭,再點鍵盤圖示。
 
 MSG
 

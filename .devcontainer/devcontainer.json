@@ -1,0 +1,20 @@
+{
+  "name": "Google review scraper",
+  "build": { "dockerfile": "../Dockerfile", "context": ".." },
+  "init": true,
+  "runArgs": ["--shm-size=1g"],
+  "containerUser": "root",
+  "remoteUser": "root",
+  "containerEnv": {
+    // Inside the workspace (and git-ignored), so the Google login survives container rebuilds.
+    "PROFILE_DIR": "${containerWorkspaceFolder}/chrome-profile"
+  },
+  "forwardPorts": [3000, 6080],
+  "portsAttributes": {
+    "3000": { "label": "評論抓取", "onAutoForward": "notify" },
+    "6080": { "label": "登入 Google", "onAutoForward": "notify" }
+  },
+  "otherPortsAttributes": { "onAutoForward": "ignore" },
+  "postCreateCommand": "npm ci --omit=dev",
+  "postAttachCommand": "bash cloud/codespace.sh"
+}

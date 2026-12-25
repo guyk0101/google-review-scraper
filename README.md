@@ -167,6 +167,22 @@ tailscale funnel --bg --https=443 http://127.0.0.1:8787
 
 Use the resulting Funnel URL as the MCP server URL. Prefer the bearer-token form if the client supports it; otherwise use the long secret path form only for private testing.
 
+## GitHub Codespaces
+
+A free way to run the scraper in the cloud with your own Google login. It works from a phone browser.
+
+1. On GitHub, open this repository, choose the branch, then `Code` > `Codespaces` > create a codespace. The first start takes a few minutes.
+2. The terminal prints a login link. Open it, sign in to Google, then close the browser tab shown inside that page. You type the password yourself, and only your GitHub account can open the link.
+3. The terminal then prints the web app link. Paste a Google Maps place URL there and copy or download the JSON.
+
+Later starts skip the login while the Google session is valid. To sign in again, run `bash cloud/codespace.sh login` in the codespace terminal.
+
+Notes:
+
+- GitHub deletes a codespace, including the login, after 30 days without use. Choose `Keep codespace` in its menu on <https://github.com/codespaces> to prevent that.
+- Keep ports 3000 and 6080 private. The login lives in `chrome-profile`, which is git-ignored.
+- Google may ask for extra verification, or refuse the login, when it comes from a data center address.
+
 ## Cloud Deployment
 
 `compose.yaml` runs the MCP server on an always-on cloud VM with the same three parts as a home setup: the MCP server, a signed-in persistent browser profile, and a Tailscale Funnel HTTPS endpoint. x86 and ARM hosts both work. Plan for at least 2 GB of RAM.
@@ -192,7 +208,7 @@ The VM must keep its disk. Do not use throwaway containers, because the Google l
    ./cloud/login.sh
    ```
 
-   The script prints a link and a one-time password. Open the link on any phone or computer in your tailnet, sign in to Google, then close the browser window. The script then checks the login and starts the MCP server.
+   The script prints a one-time link. Open it on any phone or computer in your tailnet, sign in to Google, then close the browser tab shown inside that page. The script then checks the login and starts the MCP server.
 
 4. Use `https://<PUBLIC_HOST>/mcp` with `Authorization: Bearer <MCP_SHARED_SECRET>`, or `https://<PUBLIC_HOST>/mcp/<MCP_SHARED_SECRET>`, as the MCP server URL.
 

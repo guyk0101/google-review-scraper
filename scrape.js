@@ -1255,7 +1255,7 @@ async function main() {
     await waitForMapReady(page, options);
 
     if (options.requireSignIn && !(await isSignedIn(page))) {
-      throw new Error("Google session is not signed in, so Maps would only show a few reviews. Sign in again with ./cloud/login.sh.");
+      throw new Error("Google session is not signed in, so Maps would only show a few reviews. Sign in again with cloud/login.sh, or with cloud/codespace.sh login in a Codespace.");
     }
 
     const placeName = await extractPlaceName(page);
