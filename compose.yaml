@@ -1,0 +1,49 @@
+services:
+  tailscale:
+    image: tailscale/tailscale:stable
+    hostname: ${TS_HOSTNAME:-google-reviews}
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:?Set TS_AUTHKEY in .env}
+      TS_AUTH_ONCE: "true"
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./cloud/tailscale:/config:ro
+    healthcheck:
+      test: ["CMD", "tailscale", "status", "--peers=false"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  mcp: &app
+    build: .
+    image: google-review-scraper
+    # Shares Tailscale's network, so nothing is published on the host itself.
+    network_mode: service:tailscale
+    depends_on:
+      tailscale:
+        condition: service_healthy
+        restart: true
+    environment:
+      MCP_SHARED_SECRET: ${MCP_SHARED_SECRET:?Set MCP_SHARED_SECRET in .env}
+      MCP_ALLOWED_HOSTS: localhost,127.0.0.1,${PUBLIC_HOST:?Set PUBLIC_HOST in .env}
+    volumes:
+      - chrome-profile:/data/chrome-profile
+    init: true
+    shm_size: 1gb
+    restart: unless-stopped
+
+  # Started only by cloud/login.sh.
+  login:
+    <<: *app
+    profiles: [login]
+    command: ["bash", "cloud/login-browser.sh"]
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST:?Set PUBLIC_HOST in .env}
+    restart: "no"
+
+volumes:
+  tailscale-state:
+  chrome-profile:

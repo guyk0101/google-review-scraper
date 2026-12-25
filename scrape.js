@@ -1,6 +1,8 @@
 const fs = require("fs");
 const path = require("path");
 
+const { isSignedIn } = require("./google-session");
+
 const DEFAULT_LOCALE = "zh-TW";
 const DEFAULT_MAX_SCROLLS = 120;
 const DEFAULT_OUTPUT_DIR = "output";
@@ -60,6 +62,7 @@ function parseArgs(argv) {
     waitNetworkIdle: process.env.WAIT_NETWORKIDLE === "true",
     headless: process.env.HEADLESS !== "false",
     cleanupProfileCache: process.env.CLEAN_PROFILE_CACHE !== "false",
+    requireSignIn: process.env.REQUIRE_SIGN_IN === "true",
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -1251,6 +1254,10 @@ async function main() {
     await page.goto(options.url, { waitUntil: "domcontentloaded", timeout: 90000 });
     await waitForMapReady(page, options);
 
+    if (options.requireSignIn && !(await isSignedIn(page))) {
+      throw new Error("Google session is not signed in, so Maps would only show a few reviews. Sign in again with ./cloud/login.sh.");
+    }
+
     const placeName = await extractPlaceName(page);
     const overallRating = await extractOverallRating(page, placeName);
     const loadedReviews = await collectReviewsWithRetry(page, options, cutoffDate);
@@ -1330,4 +1337,5 @@ module.exports = {
   extractPlaceName,
   extractOverallRating,
   buildRatingComparison,
+  clearProfileLocks,
 };

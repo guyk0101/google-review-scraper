@@ -155,6 +155,7 @@ Useful environment variables:
 - `MCP_SHARED_SECRET`: shared secret for MCP requests.
 - `SCRAPE_TIMEOUT_MS`: scraper timeout per MCP call. Default: `300000` (5 minutes).
 - `MCP_KEEP_JOB_FILES`: set to `true` to keep MCP job directories on disk. Default is unset/false, so successful MCP jobs are loaded into memory and their `mcp-jobs/<jobId>` files are deleted.
+- `REQUIRE_SIGN_IN`: set to `true` to fail a scrape when the browser profile is not signed in to Google. Default is unset/false.
 - `BROWSER_CHANNEL`, `PROFILE_DIR`, `LOCALE`, `TIMEZONE`, `HEADLESS`: forwarded to the scraper.
 
 Expose with Tailscale Funnel for a personal HTTPS endpoint:
@@ -165,6 +166,44 @@ tailscale funnel --bg --https=443 http://127.0.0.1:8787
 ```
 
 Use the resulting Funnel URL as the MCP server URL. Prefer the bearer-token form if the client supports it; otherwise use the long secret path form only for private testing.
+
+## Cloud Deployment
+
+`compose.yaml` runs the MCP server on an always-on cloud VM with the same three parts as a home setup: the MCP server, a signed-in persistent browser profile, and a Tailscale Funnel HTTPS endpoint. x86 and ARM hosts both work. Plan for at least 2 GB of RAM.
+
+The VM must keep its disk. Do not use throwaway containers, because the Google login lives in the `chrome-profile` volume.
+
+1. On the VM, install Docker and get the code:
+
+   ```bash
+   curl -fsSL https://get.docker.com | sudo sh
+   sudo usermod -aG docker "$USER" && newgrp docker
+   git clone https://github.com/guyk0101/google-review-scraper.git
+   cd google-review-scraper
+   cp .env.example .env
+   ```
+
+2. Fill in `.env`. Create the auth key in the Tailscale admin console, and make sure Funnel and HTTPS certificates are enabled for your tailnet. If the name in `TS_HOSTNAME` is already taken, Tailscale adds a suffix, and `PUBLIC_HOST` must match the final name.
+
+3. Start everything and sign in to Google once:
+
+   ```bash
+   docker compose build
+   ./cloud/login.sh
+   ```
+
+   The script prints a link and a one-time password. Open the link on any phone or computer in your tailnet, sign in to Google, then close the browser window. The script then checks the login and starts the MCP server.
+
+4. Use `https://<PUBLIC_HOST>/mcp` with `Authorization: Bearer <MCP_SHARED_SECRET>`, or `https://<PUBLIC_HOST>/mcp/<MCP_SHARED_SECRET>`, as the MCP server URL.
+
+Notes:
+
+- Only port 443 (the MCP server) is public. The login window on port 8443 is reachable only from your tailnet.
+- Signed-out Maps sessions show only about five reviews. The cloud setup sets `REQUIRE_SIGN_IN=true`, so a scrape fails with a clear message instead of returning a partial result. Run `./cloud/login.sh` again when that happens.
+- Google may ask for extra verification, or refuse the login, when it comes from a data center address.
+- The `chrome-profile` volume and `.env` hold credentials. Anyone with access to the VM can use them, so consider a separate Google account.
+- Disable key expiry for this machine in the Tailscale admin console, or it goes offline when the key expires.
+- To update: `git pull && docker compose build && docker compose up -d`.
 
 ## Completeness Check
 

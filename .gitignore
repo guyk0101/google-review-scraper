@@ -8,3 +8,4 @@ reviews.json
 reviews.csv
 reviews-page.png
 *.log
+.env
