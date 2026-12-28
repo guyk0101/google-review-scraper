@@ -7,7 +7,7 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/Applications/Codex.app/Contents/Resources/node</string>
+    <string>/Users/your-user/.local/bin/node</string>
     <string>/path/to/google-review-scraper-mcp/mcp-server.mjs</string>
   </array>
 
@@ -23,7 +23,7 @@
     <key>MCP_PORT</key>
     <string>8787</string>
     <key>PATH</key>
-    <string>/Applications/Codex.app/Contents/Resources:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/Users/your-user/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
 
   <key>RunAtLoad</key>

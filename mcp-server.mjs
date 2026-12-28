@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +26,13 @@ const SCRAPE_TIMEOUT_MS = Number(process.env.SCRAPE_TIMEOUT_MS || 300000);
 const FINISHED_JOB_TTL_MS = Number(process.env.MCP_FINISHED_JOB_TTL_MS || 3600000);
 const KEEP_JOB_FILES = process.env.MCP_KEEP_JOB_FILES === "true";
 const MAX_JOB_LOG_LINES = 300;
+const NODE_CANDIDATES = [
+  process.execPath,
+  "/Users/guyk/.local/bin/node",
+  "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node",
+  "/opt/homebrew/bin/node",
+  "/usr/local/bin/node",
+];
 const PROFILE_CACHE_PATHS = [
   "Default/Cache",
   "Default/Code Cache",
@@ -494,8 +502,13 @@ function createScrapeJob({ url, months, maxScrolls }) {
 
   scrapeJobs.set(id, job);
   jobsByKey.set(key, id);
-  job.promise = scrapeQueue.then(() => runScrapeJob(job));
-  scrapeQueue = job.promise.catch(() => {});
+  job.promise = scrapeQueue.then(() => runScrapeJob(job)).catch((error) => {
+    job.status = "failed";
+    job.error = `Scrape job crashed: ${error.message}`;
+    job.finishedAt = Date.now();
+    appendLog(job.log, job.error);
+  });
+  scrapeQueue = job.promise;
   return job;
 }
 
@@ -536,7 +549,12 @@ async function runScrapeJob(job) {
     "2.2",
   ];
 
-  const child = spawn(process.execPath, args, {
+  const nodePath = NODE_CANDIDATES.find((candidate) => candidate && existsSync(candidate));
+  if (!nodePath) {
+    throw new Error(`Node executable not found. Checked: ${NODE_CANDIDATES.join(", ")}`);
+  }
+
+  const child = spawn(nodePath, args, {
     cwd: __dirname,
     env: {
       ...process.env,
