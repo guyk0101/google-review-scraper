@@ -65,16 +65,19 @@ npm run scrape -- --url "https://maps.app.goo.gl/GgtVZdgwUUT2af6o9" --browser-ch
 
 - `--url`: Google Maps URL. Required unless `GOOGLE_MAPS_URL` is set.
 - `--months`: recent-review window in months. Default: `6`.
+- `--min-reviews`: if the `--months` window has fewer reviews, continue into older ones until this many are collected. Default: `0` (off).
+- `--max-months`: how far back `--min-reviews` may go, in months. Default: `24`.
 - `--max-scrolls`: safety limit for scrolling the review feed. Default: `120`.
 - `--output-dir`: output directory. Default: `output`.
 - `--review-retries`: reload and retry when reviews are empty or limited. Default: `1`.
 - `--page-settle-ms`: wait after page load before opening reviews. Default: `2000`.
 - `--wait-networkidle`: wait for network idle after page load/reload. Slower but conservative.
-- `--fast`: faster adaptive scrolling preset. Uses shorter page settle time and larger scroll steps.
+- `--fast`: faster adaptive scrolling preset. Uses shorter page settle time and jumps to the end of the feed.
 - `--scroll-delay-ms`: maximum adaptive wait after each review-feed scroll. Default: `2000`.
 - `--poll-interval-ms`: adaptive wait polling interval. Default: `100`.
 - `--stale-scroll-limit`: stop after this many scrolls with no new reviews. Default: `4`.
-- `--scroll-step-multiplier`: review-feed scroll distance multiplier. Default: `1.6`.
+- `--scroll-step-multiplier`: scroll distance in feed heights. Default: `0`, which jumps to the end of the feed so each scroll loads a new batch. Set a value such as `1.3` for slower, smaller steps.
+- `--max-runtime-ms`: stop scrolling after this much run time and save the reviews loaded so far. Default: `0` (off).
 - `--locale`: browser locale. Default: `zh-TW`.
 - `--timezone`: browser timezone, such as `Asia/Taipei`.
 - `--viewport-width`: browser viewport width. Default: `1440`.
@@ -105,6 +108,10 @@ Each review includes the author, rating, original date text, parsed date, date c
 
 `reviews.json` also includes a `metadata.summary` object with count, average rating, rating counts, and low-score review count.
 
+`metadata.stopReason` is `range-reached`, `enough-reviews`, `max-months-reached`, `no-more-reviews`, `max-scrolls`, or `time-limit`. `metadata.isPartial` is `true` when reviews in the `--months` window may be missing: when one of the last two came before the window was covered, or when `metadata.sortedByNewest` is `false`. Google Maps does not allow sorting while the browser profile is signed out.
+
+`metadata.coverage` holds the approximate oldest and newest review dates. When `oldestDateIsYearOnly` is `true`, Google gave only a whole number of years, so the oldest reviews may be up to a year older. `metadata.extendedBeyondMonths` is `true` when `--min-reviews` added reviews from before the window.
+
 ## Local Web App
 
 Run a local browser UI for creating review JSON files:
@@ -125,32 +132,29 @@ Run a Streamable HTTP MCP server so ChatGPT or another MCP client can call the s
 MCP_SHARED_SECRET="replace-with-a-long-random-secret" npm run mcp
 ```
 
-The server listens on `http://127.0.0.1:8787/mcp` by default. It exposes one prompt and five tools.
+The server listens on `http://127.0.0.1:8787/mcp` by default. It exposes one prompt and four tools.
 
 Prompt:
 
-- `google_maps_review_analysis_zh_tw`: Traditional Chinese Google Maps review analysis prompt for restaurants, hotels, attractions, shops, services, and other places. It defaults to the most recent 8 months and formats the answer with low-score ratio, key negative reasons, positives, risks, and conclusion. For large review sets, the prompt instructs clients to consume reviews in batches, keep representative evidence per batch, and merge newer and older batches into one final report.
+- `google_maps_review_analysis_zh_tw`: Traditional Chinese Google Maps review analysis prompt for restaurants, hotels, attractions, shops, services, and other places. It defaults to at least the most recent 3 months and 300 reviews, and formats the answer with low-score ratio, key negative reasons, positives, risks, and conclusion.
 
 Tools:
 
-- `start_google_reviews_scrape`: starts a background scrape and returns a `jobId`. It does not return reviews. If the same `url`/`months`/`maxScrolls` job is already queued, running, or recently finished, it returns the existing `jobId` instead of starting a duplicate.
-- `get_google_reviews_scrape_status`: polls a `jobId` without returning the full `reviews` array. Use this for large places to avoid oversized MCP responses. When it returns `done`, it includes `metadata`, compact `summary`, and a recommended batch plan.
-- `get_google_reviews_batch`: returns bounded, de-identified review batches after a job is done. Reviewer names/raw text/id fields are omitted and email addresses inside text are redacted. Use `order: "oldest-first"` and `batchSize: 200` for historical-to-recent analysis, then merge batch notes into a final report weighted toward newer reviews.
-- `get_google_reviews_scrape_result`: legacy/full result polling. When it returns `done`, it includes `metadata`, `reviews`, and a compact `summary`. For large places, prefer `get_google_reviews_scrape_status` plus `get_google_reviews_batch` instead of this full-result tool.
+- `start_google_reviews_scrape`: starts a background scrape and returns a `jobId`. It does not return reviews. If the same `url`/`months`/`minReviews`/`maxScrolls` job is already queued, running, or recently done, it returns the existing `jobId` instead of starting a duplicate. If that job failed, calling it again starts a new job.
+- `get_google_reviews_scrape_status`: waits up to about 25 seconds for the job, then answers. While the job runs it reports how many reviews are loaded. When `done`, it returns the rating statistics for all reviews, the covered dates, and any limits. `recentStats` is added when older reviews were included.
+- `get_google_reviews_batch`: returns review texts, newest first, up to 200 per batch. Each review is one line, such as `2★ 2026-12-14 讚 3: text`. Dates show only the month or year when Google gives nothing more exact. Reviews without text are counted but not listed. Reviewer names and ids are left out, and email addresses inside text are redacted.
 - `get_google_maps_review_analysis_prompt`: returns the same Traditional Chinese analysis template as a tool for MCP clients that do not expose MCP prompt listing or prompt retrieval.
 
-The MCP tools always use the recent-months window, so `months` is the only time-range control. The default is `months: 8` and `maxScrolls: 120`. Large places can take several minutes in the background.
+The MCP tools put recent reviews first. They always cover the last `months` (default `3`). If that gives fewer than `minReviews` (default `300`), they add older reviews until there are enough, going back at most 24 months. Use `minReviews: 0` for an exact period. The default for `maxScrolls` is `120`. Large places can take several minutes in the background.
 
 Recommended client flow:
 
 1. Get or follow the `google_maps_review_analysis_zh_tw` prompt. If the client cannot list MCP prompts, call `get_google_maps_review_analysis_prompt`.
-2. Call `start_google_reviews_scrape` once with the Google Maps URL. Use `months: 8` unless the user asks for a different window.
-3. Wait 10 seconds, then call `get_google_reviews_scrape_status` with the same `jobId`.
-4. Keep polling `get_google_reviews_scrape_status` every 10 seconds while `status` is `queued` or `running`. Do not start another job for the same URL.
-5. When `status` is `done`, call `get_google_reviews_batch` instead of the full-result tool for medium or large places.
-6. Read batches with `order: "oldest-first"` and `batchSize: 200`. Summarize each older batch internally, keep important evidence, then merge those notes with newer batches for the final report.
-
-Use `get_google_reviews_scrape_result` only for small review sets. Returning the full JSON for hundreds of reviews can cause MCP/client timeouts or oversized responses.
+2. Call `start_google_reviews_scrape` once with the Google Maps URL. Keep the defaults unless the user asks for a different window. For an exact period, set `months` and `minReviews: 0`.
+3. Call `get_google_reviews_scrape_status` with the `jobId`. It waits for the job, so no pause is needed between calls.
+4. Call it again while `status` is `queued` or `running`. Do not start another job for the same URL.
+5. When `status` is `done`, take the statistics from that response and read the texts with `get_google_reviews_batch` until `hasNextBatch` is `false`.
+6. Base the report mainly on the newer reviews and use older ones as background.
 
 Authentication:
 
@@ -164,7 +168,8 @@ Useful environment variables:
 - `MCP_HOST`: MCP listen host. Default: `127.0.0.1`.
 - `MCP_ALLOWED_HOSTS`: comma-separated hostnames accepted by the MCP SDK host-header guard. Default: `localhost,127.0.0.1,imac.tail716865.ts.net`.
 - `MCP_SHARED_SECRET`: shared secret for MCP requests.
-- `SCRAPE_TIMEOUT_MS`: scraper timeout per MCP call. Default: `300000` (5 minutes).
+- `MCP_STATUS_WAIT_MS`: how long a status call waits for the job. Default: `25000`. Lower it if the client times out.
+- `SCRAPE_TIMEOUT_MS`: scraper timeout per MCP call. Default: `300000` (5 minutes). Scrolling stops up to 45 seconds earlier so the reviews loaded so far are saved as a partial result.
 - `MCP_KEEP_JOB_FILES`: set to `true` to keep MCP job directories on disk. Default is unset/false, so successful MCP jobs are loaded into memory and their `mcp-jobs/<jobId>` files are deleted.
 - `BROWSER_CHANNEL`, `PROFILE_DIR`, `LOCALE`, `TIMEZONE`, `HEADLESS`: forwarded to the scraper.
 
@@ -254,7 +259,7 @@ Do not delete `chrome-profile` during normal maintenance. It stores the warmed b
 - Long `queued` status: another scrape is already running. The server runs one scrape at a time to avoid Chrome profile contention.
 - Long `running` status: the scraper is still scrolling Google Maps. Large places can take 5 minutes or more, especially near `maxScrolls: 120`.
 - `Google Maps is limiting review content`: the Chrome profile/session is being limited by Google Maps. Run once with a visible browser and the same profile, sign in or interact normally if needed, then retry.
-- Large token/tool output: do not call `list_resources` for this server unless needed, and avoid `get_google_reviews_scrape_result` for large places. Use the status and batch tools.
+- Large token/tool output: do not call `list_resources` for this server unless needed. If a batch is too large for the client, use a smaller `batchSize`.
 
 ## Completeness Check
 
@@ -269,12 +274,20 @@ The verification command writes `output-verify-fast/baseline` and `output-verify
 You can also run the steps manually:
 
 ```bash
-npm run scrape -- --url "https://maps.app.goo.gl/GgtVZdgwUUT2af6o9" --browser-channel chrome --profile-dir ./chrome-profile --output-dir output-baseline --scroll-delay-ms 3000 --stale-scroll-limit 6
+npm run scrape -- --url "https://maps.app.goo.gl/GgtVZdgwUUT2af6o9" --browser-channel chrome --profile-dir ./chrome-profile --output-dir output-baseline --scroll-delay-ms 3000 --stale-scroll-limit 6 --scroll-step-multiplier 1.3
 npm run scrape -- --url "https://maps.app.goo.gl/GgtVZdgwUUT2af6o9" --browser-channel chrome --profile-dir ./chrome-profile --output-dir output-fast --fast
 npm run compare -- output-baseline/reviews.json output-fast/reviews.json
 ```
 
 If `Missing from candidate` is `0`, the faster run matched the baseline for the loaded review set.
+
+## Tests
+
+```bash
+npm test
+```
+
+The tests use made-up reviews and a stub scraper. They do not contact Google or use `chrome-profile`. The page test needs Google Chrome and is skipped without it.
 
 ## GitHub Actions
 

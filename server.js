@@ -140,8 +140,6 @@ function runScrape(job) {
     "80",
     "--stale-scroll-limit",
     "6",
-    "--scroll-step-multiplier",
-    "2.2",
   ];
 
   const child = spawn(process.execPath, args, {

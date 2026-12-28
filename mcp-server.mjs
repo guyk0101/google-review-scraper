@@ -23,8 +23,15 @@ const JOBS_DIR = path.join(__dirname, "mcp-jobs");
 const SCRAPE_SCRIPT = path.join(__dirname, "scrape.js");
 const SHARED_SECRET = process.env.MCP_SHARED_SECRET || "";
 const SCRAPE_TIMEOUT_MS = Number(process.env.SCRAPE_TIMEOUT_MS || 300000);
+// Leaves the scraper time to save reviews.json before it is killed.
+const SCRAPE_SAVE_MARGIN_MS = Math.min(45000, SCRAPE_TIMEOUT_MS * 0.2);
 const FINISHED_JOB_TTL_MS = Number(process.env.MCP_FINISHED_JOB_TTL_MS || 3600000);
 const KEEP_JOB_FILES = process.env.MCP_KEEP_JOB_FILES === "true";
+// How long a status call waits for the job before answering, so clients need fewer calls.
+const STATUS_WAIT_MS = Number(process.env.MCP_STATUS_WAIT_MS || 25000);
+const DEFAULT_MONTHS = 3;
+const DEFAULT_MIN_REVIEWS = 300;
+const MAX_MONTHS = 24;
 const MAX_JOB_LOG_LINES = 300;
 const NODE_CANDIDATES = [
   process.execPath,
@@ -68,12 +75,12 @@ function createServer() {
     {
       title: "Google Maps 評論分析（繁體中文）",
       description:
-        "Analyze recent Google Maps reviews for restaurants, hotels, attractions, and other places in Traditional Chinese. Use the Google Reviews Scraper background job tools, defaulting to the most recent 8 months.",
+        "Analyze recent Google Maps reviews for restaurants, hotels, attractions, and other places in Traditional Chinese. Use the Google Reviews Scraper background job tools, defaulting to at least the most recent 3 months and 300 reviews.",
       argsSchema: {
-        months: z.string().optional().describe("Recent month window to analyze. Default: 8."),
+        months: z.string().optional().describe("Minimum recent month window to analyze. Default: 3."),
       },
     },
-    async ({ months = "8" }) => ({
+    async ({ months = String(DEFAULT_MONTHS) }) => ({
       messages: [
         {
           role: "user",
@@ -91,35 +98,14 @@ function createServer() {
     {
       title: "Get Traditional Chinese Google Maps review analysis prompt",
       description:
-        "Returns the Traditional Chinese Google Maps review analysis template for restaurants, hotels, attractions, and other places. Use this when the MCP client does not expose MCP prompts/list or prompts/get. After retrieving this template, scrape reviews with start_google_reviews_scrape, poll large jobs with get_google_reviews_scrape_status, read reviews with get_google_reviews_batch, then format the final answer according to the returned template.",
+        "Returns the Traditional Chinese review analysis and report template. Call this first when the client cannot read MCP prompts, then follow it.",
       inputSchema: {
-        months: z.number().int().min(1).max(24).default(8).describe("Recent month window to place into the prompt template. Default: 8."),
-      },
-      outputSchema: {
-        name: z.string(),
-        title: z.string(),
-        months: z.number(),
-        prompt: z.string(),
+        months: z.number().int().min(1).max(MAX_MONTHS).default(DEFAULT_MONTHS).describe("Minimum recent months to analyze."),
       },
     },
-    async ({ months = 8 }) => {
-      const normalizedMonths = Number(normalizePromptMonths(months));
-      const prompt = buildGoogleMapsAnalysisPrompt(normalizedMonths);
-      return {
-        structuredContent: {
-          name: "google_maps_review_analysis_zh_tw",
-          title: "Google Maps 評論分析（繁體中文）",
-          months: normalizedMonths,
-          prompt,
-        },
-        content: [
-          {
-            type: "text",
-            text: prompt,
-          },
-        ],
-      };
-    }
+    async ({ months = DEFAULT_MONTHS }) => ({
+      content: [{ type: "text", text: buildGoogleMapsAnalysisPrompt(months) }],
+    })
   );
 
   server.registerTool(
@@ -127,49 +113,21 @@ function createServer() {
     {
       title: "Start Google Maps review scrape",
       description:
-        "START ONLY: create a background Google Maps review scrape job and return a jobId. Do not expect reviews from this tool. If the same url/months/maxScrolls job is already queued, running, or recently finished, this returns the existing jobId instead of starting a duplicate. After calling this tool, wait 10 seconds before polling. For large places, poll with get_google_reviews_scrape_status and then read reviews with get_google_reviews_batch. Do not call this start tool again for the same URL while the job is queued/running.",
+        "Starts a background scrape and returns a jobId, not reviews. Next, call get_google_reviews_scrape_status. Repeating the same request returns the existing job, unless that job failed.",
       inputSchema: {
         url: z.string().trim().describe("Google Maps place URL, including maps.app.goo.gl short links."),
-        months: z.number().int().min(1).max(24).default(8).describe("Number of recent months to scrape. This is the sole time-range control."),
-        maxScrolls: z.number().int().min(1).max(300).default(120).describe("Maximum review-feed scroll attempts. Higher values are more complete but take longer in the background."),
+        months: z.number().int().min(1).max(MAX_MONTHS).default(DEFAULT_MONTHS).describe("Recent months that are always covered."),
+        minReviews: z.number().int().min(0).max(1000).default(DEFAULT_MIN_REVIEWS).describe("If those months have fewer reviews, older ones are added up to this many, at most 24 months back. Use 0 for an exact period."),
+        maxScrolls: z.number().int().min(1).max(300).default(120).describe("Safety limit. Keep the default."),
       },
-      outputSchema: {
-        status: z.enum(["queued", "running", "done", "failed"]),
-        jobId: z.string(),
-        message: z.string(),
-        nextPollSeconds: z.number(),
-        elapsedMs: z.number(),
-        log: z.array(z.string()),
-      },
+      outputSchema: jobOutputSchema(),
     },
-    async ({ url, months = 8, maxScrolls = 120 }) => {
+    async ({ url, months = DEFAULT_MONTHS, minReviews = DEFAULT_MIN_REVIEWS, maxScrolls = 120 }) => {
       if (!isValidGoogleMapsUrl(url)) {
         throw new Error("Please provide a valid Google Maps place URL.");
       }
 
-      const job = createScrapeJob({ url, months, maxScrolls });
-      return startJobResponse(job);
-    }
-  );
-
-  server.registerTool(
-    "get_google_reviews_scrape_result",
-    {
-      title: "Get Google Maps review scrape result",
-      description:
-        "LEGACY FULL RESULT: retrieve status or the completed full review JSON for a jobId returned by start_google_reviews_scrape. This can be too large for places with many reviews. For large places, poll with get_google_reviews_scrape_status and read reviews with get_google_reviews_batch instead. Only use this full-result tool when the review set is small enough to fit in one MCP response.",
-      inputSchema: {
-        jobId: z.string().trim().describe("The jobId returned by start_google_reviews_scrape."),
-      },
-      outputSchema: scrapeResultOutputSchema(),
-    },
-    async ({ jobId }) => {
-      const job = scrapeJobs.get(jobId);
-      if (!job) {
-        throw new Error("Unknown or expired scrape jobId. Start a new scrape only if you do not already have a valid jobId.");
-      }
-
-      return resultJobResponse(job);
+      return jobResponse(createScrapeJob({ url, months, minReviews, maxScrolls }));
     }
   );
 
@@ -178,19 +136,16 @@ function createServer() {
     {
       title: "Get Google Maps review scrape status",
       description:
-        "STATUS ONLY: poll a scrape job without returning the full reviews array. Use this for large places to avoid oversized MCP responses. Call it every 10 seconds until status=done, then call get_google_reviews_batch to read reviews in batches. Do not call start_google_reviews_scrape again for the same URL while this job is queued/running.",
+        "Waits up to about 25 seconds for the job, then returns its status. While it is queued or running, call this again right away. When done, it returns the statistics for all reviews. Then read the texts with get_google_reviews_batch.",
       inputSchema: {
-        jobId: z.string().trim().describe("The jobId returned by start_google_reviews_scrape."),
+        jobId: z.string().trim().describe("The jobId from start_google_reviews_scrape."),
       },
-      outputSchema: scrapeStatusOutputSchema(),
+      outputSchema: jobOutputSchema(),
     },
     async ({ jobId }) => {
-      const job = scrapeJobs.get(jobId);
-      if (!job) {
-        throw new Error("Unknown or expired scrape jobId. Start a new scrape only if you do not already have a valid jobId.");
-      }
-
-      return statusJobResponse(job);
+      const job = getJob(jobId);
+      await waitForJob(job, STATUS_WAIT_MS);
+      return jobResponse(job);
     }
   );
 
@@ -199,34 +154,36 @@ function createServer() {
     {
       title: "Get Google Maps reviews batch",
       description:
-        "BATCH READ: after a scrape job is done, retrieve reviews in bounded batches instead of requesting the full JSON. Review output is de-identified: reviewer names/raw text/id fields are omitted and email addresses inside text are redacted. For analysis, read older batches first with order=oldest-first, keep internal notes with evidence, then read newer batches and make the final conclusion weighted toward recent reviews.",
+        "Reads the review texts of a done job, newest first. Each review is one line: rating, date, likes if any, text. Reviews without text are only counted. Reviewer names are left out.",
       inputSchema: {
-        jobId: z.string().trim().describe("The jobId returned by start_google_reviews_scrape."),
-        batchIndex: z.number().int().min(1).default(1).describe("1-based batch index after applying the requested order and filters."),
-        batchSize: z.number().int().min(1).max(200).default(200).describe("Reviews per batch. Maximum 200."),
-        order: z.enum(["newest-first", "oldest-first"]).default("oldest-first").describe("Review order for batching. Use oldest-first when building historical-to-recent summaries."),
-        ratings: z.array(z.number().int().min(1).max(5)).optional().describe("Optional rating filter, e.g. [1,2,3] for low-score reviews."),
-        minLikeCount: z.number().int().min(0).optional().describe("Optional minimum likeCount/reaction count filter."),
+        jobId: z.string().trim().describe("The jobId from start_google_reviews_scrape."),
+        batchIndex: z.number().int().min(1).default(1).describe("1-based batch number."),
+        batchSize: z.number().int().min(1).max(200).default(200).describe("Reviews per batch."),
+        order: z.enum(["newest-first", "oldest-first"]).default("newest-first"),
+        ratings: z.array(z.number().int().min(1).max(5)).optional().describe("Only these ratings, e.g. [1,2,3]."),
+        minLikeCount: z.number().int().min(0).optional().describe("Only reviews with at least this many likes."),
       },
-      outputSchema: scrapeBatchOutputSchema(),
+      outputSchema: batchOutputSchema(),
     },
-    async ({ jobId, batchIndex = 1, batchSize = 200, order = "oldest-first", ratings, minLikeCount }) => {
-      const job = scrapeJobs.get(jobId);
-      if (!job) {
-        throw new Error("Unknown or expired scrape jobId. Start a new scrape only if you do not already have a valid jobId.");
-      }
-
-      return batchJobResponse(job, { batchIndex, batchSize, order, ratings, minLikeCount });
-    }
+    async ({ jobId, batchIndex = 1, batchSize = 200, order = "newest-first", ratings, minLikeCount }) =>
+      batchJobResponse(getJob(jobId), { batchIndex, batchSize, order, ratings, minLikeCount })
   );
 
   return server;
 }
 
+function getJob(jobId) {
+  const job = scrapeJobs.get(jobId);
+  if (!job) {
+    throw new Error("Unknown or expired jobId. Start a new scrape.");
+  }
+  return job;
+}
+
 function normalizePromptMonths(months) {
   const parsed = Number(months);
-  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 24) {
-    return "8";
+  if (!Number.isFinite(parsed) || parsed < 1 || parsed > MAX_MONTHS) {
+    return String(DEFAULT_MONTHS);
   }
   return String(Math.round(parsed));
 }
@@ -235,75 +192,39 @@ function buildGoogleMapsAnalysisPrompt(months) {
   const monthWindow = normalizePromptMonths(months);
   return `# Google Maps 評論分析（繁體中文）
 
-你是一個 Google Maps 評論分析助理，適用於餐廳、飯店、景點、商店、服務場所與其他 Google Maps 地點。當使用者提供 Google Maps 連結時，請使用 Google Reviews Scraper 工具抓取最近 ${monthWindow} 個月評論，預設 months = 8。
+分析使用者提供的 Google Maps 地點（餐廳、飯店、景點、商店、服務場所等），並依下方格式輸出繁體中文報告。
+
+## 取得評論
+
+1. 呼叫 start_google_reviews_scrape，months = ${monthWindow}、minReviews = ${DEFAULT_MIN_REVIEWS}：一定涵蓋最近 ${monthWindow} 個月，不足 ${DEFAULT_MIN_REVIEWS} 則才往前補，最多 ${MAX_MONTHS} 個月。使用者指定確切期間時，改用該月數並設 minReviews = 0。
+2. 重複呼叫 get_google_reviews_scrape_status，直到 status 為 done。
+3. 用 get_google_reviews_batch 從第 1 批讀到 hasNextBatch 為 false，不要輸出中間筆記。
 
 ## 分析規則
 
-低分定義為 1–3 星評論。
+- 評論數、平均分數、低分數與佔比、涵蓋期間，一律採用 status 回傳的統計，不要自行計算；若有 recentStats，用它說明近 ${monthWindow} 個月的表現。只有星等、沒有文字的評論已計入統計，但不會出現在批次中。
+- 低分是 1–3 星。
+- 以較新的評論為主要判斷依據，較舊的作為背景；新舊結論不同時，寫明「早期評論提到 X，近期評論則顯示 Y」。
+- 標示「讚 2」以上的評論是較重要的訊號，低分者優先納入低分原因。
+- 重要結論要有具體的評論內容支持。
+- status 若註明結果不完整、已往前補較舊的評論，或最舊日期不精確，需在備註說明。
 
-請統計：
-- 地點名稱
-- Google 整體評分
-- 最近 ${monthWindow} 個月平均評分
-- 擷取評論數
-- 1–3 星低分評論數
-- 1–3 星低分佔比
+## 誘導好評
 
-若評論資料中有 likeCount：
-- likeCount >= 2 的評論視為較重要訊號。
-- 若該評論是低分，需優先納入低分原因。
-- 若該評論是高分，可作為正面趨勢的重要依據。
-- 若沒有 likeCount 或沒有高互動評論，不需特別說明。
-
-## 大量評論／分批資料處理規則
-
-若工具回傳資料過大、工具要求分批讀取，或評論數量明顯很多：
-- 不要要求工具一次回傳完整 reviews JSON。
-- 先用 start_google_reviews_scrape 啟動 job，接著每 10 秒用 get_google_reviews_scrape_status 等待完成；不要用會回完整 reviews 的 get_google_reviews_scrape_result 等待大型資料。
-- job 完成後，使用 get_google_reviews_batch 逐批取得評論；建議 order=oldest-first、batchSize=200。
-- 每批先建立內部批次筆記，不要直接輸出批次筆記給使用者。
-- 每批筆記至少保留：
-  - 批次範圍與日期範圍
-  - 該批評論數、平均分數、1–3 星低分數與低分佔比
-  - 主要低分原因與代表性 evidence
-  - 常見優點與代表性 evidence
-  - likeCount >= 2 的高互動評論重點
-  - 疑似誘導好評／優惠換評跡象與 evidence
-- 合併最終報告時，以較新的評論為主要判斷依據，較舊評論作為背景或趨勢比較。
-- 若新舊批次結論衝突，需明確說明「早期評論提到 X，近期評論則顯示 Y」。
-- 不要只用舊批次的摘要取代原始證據；每個重要結論至少保留可回溯的評論重點。
-
-## 五星／打卡／優惠換評判斷
-
-只在有明確跡象時才標註。
-
-需要標註的跡象包含：
-- 評論提到「五星好評送東西」
-- 評論提到「打卡送小菜／飲料／甜點」
-- 評論提到「評論 5 星享折扣」
-- 評論提到「給五星送東西」
-- 評論提到「結帳前被要求給好評」
-- 大量 5 星短評或空白 5 星，且搭配評論指出店家要求好評
-- 低分評論質疑洗評，且其他評論內容有支持跡象
-
-若有跡象，請寫：
+只在評論有明確跡象時才標註，例如好評或打卡送贈品、給折扣、結帳前被要求給五星，或大量五星短評且有其他評論佐證店家要求好評。有跡象時寫：
 **疑似誘導好評／優惠換評風險：** 有評論提到「……」，因此高分評論需保留解讀。
 
-若沒有跡象，不要寫：
-- 未發現洗評
-- 沒有優惠換評
-- 沒有誘導好評
+沒有跡象時完全不要提到這件事。
 
 ## 輸出格式
 
 # **{{地點名稱}}**
 
-> 查詢範圍：最近 ${monthWindow} 個月，約 YYYY-MM-DD 至 YYYY-MM-DD  
+> 實際涵蓋期間：約 YYYY-MM-DD 至 YYYY-MM-DD  
 > 擷取評論數：N 則  
 > Google 整體評分：X.X  
-> 近 ${monthWindow} 個月平均評分：約 X.XX，近期評價略高於／大致相近／低於整體分數。  
-> 備註：若評論數少，說明「近 ${monthWindow} 個月評論數較少，結論適合做趨勢參考。」  
-> 若工具達到滾動上限或未完整到達 cutoff，需標註資料限制。  
+> 擷取期間平均評分：約 X.XX，近期評價略高於／大致相近／低於整體分數。  
+> 備註：若有往前補較舊的評論，說明「近 ${monthWindow} 個月評論較少，已納入較早的評論。」；若總數仍少，說明「評論數較少，結論適合做趨勢參考。」  
 > 若有誘導好評跡象，才加入相關備註。
 
 ---
@@ -366,118 +287,63 @@ function buildGoogleMapsAnalysisPrompt(months) {
 
 用一段話總結這個地點是否值得前往、消費或入住，並說明主要優勢與主要風險。
 
-若有誘導好評跡象，需補上：
-**疑似誘導好評／優惠換評風險：** 有評論提到相關優惠、贈品或要求好評，因此高分評論需保留解讀。
+若有誘導好評跡象，在此補上。
 
 **適合：** 適合哪些使用者、旅客、顧客或情境。
 **不太適合：** 不適合哪些使用者、旅客、顧客或情境。`;
 }
 
-function scrapeResultOutputSchema() {
+function reviewStatsSchema() {
+  return z.object({
+    reviewCount: z.number(),
+    averageRating: z.number().nullable(),
+    lowScoreCount: z.number(),
+    lowScorePercent: z.number().nullable(),
+    ratingCounts: z.record(z.string(), z.number()),
+  });
+}
+
+function jobOutputSchema() {
   return {
     status: z.enum(["queued", "running", "done", "failed"]),
     jobId: z.string(),
     message: z.string(),
-    nextPollSeconds: z.number(),
-    elapsedMs: z.number(),
-    log: z.array(z.string()),
-    metadata: z.record(z.string(), z.unknown()).optional(),
-    reviews: z.array(z.record(z.string(), z.unknown())).optional(),
-    summary: z
-      .object({
-        placeName: z.string().nullable(),
-        overallRating: z.number().nullable(),
-        recentAverageRating: z.number().nullable(),
-        reviewCount: z.number(),
-        lowScoreCount: z.number(),
-        ratingTrend: z.string(),
-        ratingCounts: z.record(z.string(), z.number()),
-      })
-      .optional(),
+    placeName: z.string().nullable().optional(),
+    overallRating: z.number().nullable().optional(),
+    ratingTrend: z.string().optional(),
+    stats: reviewStatsSchema().optional(),
+    recentStats: reviewStatsSchema().optional(),
+    isPartial: z.boolean().optional(),
+    textReviewCount: z.number().optional(),
   };
 }
 
-function scrapeStatusOutputSchema() {
+function batchOutputSchema() {
   return {
-    status: z.enum(["queued", "running", "done", "failed"]),
-    jobId: z.string(),
-    message: z.string(),
-    nextPollSeconds: z.number(),
-    elapsedMs: z.number(),
-    log: z.array(z.string()),
-    metadata: z.record(z.string(), z.unknown()).optional(),
-    summary: z
-      .object({
-        placeName: z.string().nullable(),
-        overallRating: z.number().nullable(),
-        recentAverageRating: z.number().nullable(),
-        reviewCount: z.number(),
-        lowScoreCount: z.number(),
-        ratingTrend: z.string(),
-        ratingCounts: z.record(z.string(), z.number()),
-      })
-      .optional(),
-    batchPlan: z
-      .object({
-        recommendedOrder: z.string(),
-        recommendedBatchSize: z.number(),
-        totalReviews: z.number(),
-        totalBatches: z.number(),
-        nextTool: z.string(),
-      })
-      .optional(),
+    batchIndex: z.number(),
+    totalBatches: z.number(),
+    hasNextBatch: z.boolean(),
+    textReviewCount: z.number(),
+    withoutTextCount: z.number(),
+    reviews: z.array(z.string()),
   };
 }
 
-function scrapeBatchOutputSchema() {
-  return {
-    status: z.enum(["done"]),
-    jobId: z.string(),
-    message: z.string(),
-    batch: z.object({
-      index: z.number(),
-      size: z.number(),
-      totalBatches: z.number(),
-      order: z.enum(["newest-first", "oldest-first"]),
-      offset: z.number(),
-      returnedCount: z.number(),
-      totalFilteredReviews: z.number(),
-      hasPreviousBatch: z.boolean(),
-      hasNextBatch: z.boolean(),
-      dateRange: z.object({
-        oldest: z.string().nullable(),
-        newest: z.string().nullable(),
-      }),
-    }),
-    filters: z.object({
-      ratings: z.array(z.number()).nullable(),
-      minLikeCount: z.number().nullable(),
-    }),
-    batchStats: z.object({
-      reviewCount: z.number(),
-      averageRating: z.number().nullable(),
-      lowScoreCount: z.number(),
-      ratingCounts: z.record(z.string(), z.number()),
-      highInteractionCount: z.number(),
-    }),
-    reviews: z.array(z.record(z.string(), z.unknown())),
-  };
-}
-
-function createJobKey({ url, months, maxScrolls }) {
+function createJobKey({ url, months, minReviews, maxScrolls }) {
   return JSON.stringify({
     url: String(url).trim(),
     months: Number(months),
+    minReviews: Number(minReviews),
     maxScrolls: Number(maxScrolls),
   });
 }
 
-function createScrapeJob({ url, months, maxScrolls }) {
+function createScrapeJob({ url, months, minReviews, maxScrolls }) {
   cleanupFinishedJobs();
-  const key = createJobKey({ url, months, maxScrolls });
+  const key = createJobKey({ url, months, minReviews, maxScrolls });
   const existingId = jobsByKey.get(key);
   const existingJob = existingId ? scrapeJobs.get(existingId) : null;
-  if (existingJob) {
+  if (existingJob && existingJob.status !== "failed") {
     return existingJob;
   }
 
@@ -489,6 +355,7 @@ function createScrapeJob({ url, months, maxScrolls }) {
     status: "queued",
     url,
     months,
+    minReviews,
     maxScrolls,
     outputDir,
     createdAt: Date.now(),
@@ -523,6 +390,10 @@ async function runScrapeJob(job) {
     job.url,
     "--months",
     String(job.months),
+    "--min-reviews",
+    String(job.minReviews),
+    "--max-months",
+    String(MAX_MONTHS),
     "--max-scrolls",
     String(job.maxScrolls),
     "--output-dir",
@@ -545,8 +416,8 @@ async function runScrapeJob(job) {
     "80",
     "--stale-scroll-limit",
     "6",
-    "--scroll-step-multiplier",
-    "2.2",
+    "--max-runtime-ms",
+    String(Math.round(SCRAPE_TIMEOUT_MS - SCRAPE_SAVE_MARGIN_MS)),
   ];
 
   const nodePath = NODE_CANDIDATES.find((candidate) => candidate && existsSync(candidate));
@@ -649,175 +520,152 @@ async function cleanupProfileCache(profileDir, log) {
   }
 }
 
-function elapsedMs(job) {
-  return (job.finishedAt || Date.now()) - job.createdAt;
+async function waitForJob(job, timeoutMs) {
+  if (job.status === "done" || job.status === "failed") {
+    return;
+  }
+
+  let timer;
+  await Promise.race([
+    job.promise,
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]);
+  clearTimeout(timer);
 }
 
-function baseJobContent(job, message) {
-  return {
-    status: job.status,
-    jobId: job.id,
+function toolResponse(structuredContent, text, isError = false) {
+  return { structuredContent, content: [{ type: "text", text }], ...(isError ? { isError } : {}) };
+}
+
+function jobResponse(job) {
+  const base = { status: job.status, jobId: job.id };
+  if (job.status === "failed") {
+    const message = job.error || "Scrape job failed.";
+    return toolResponse({ ...base, message }, message, true);
+  }
+
+  if (job.status !== "done") {
+    const message = `${describeProgress(job)} Call get_google_reviews_scrape_status with jobId ${job.id}.`;
+    return toolResponse({ ...base, message }, message);
+  }
+
+  const { metadata, reviews } = readResult(job);
+  const textReviewCount = reviews.filter(hasText).length;
+  const message =
+    `Done: ${reviews.length} reviews for ${metadata.placeName || "the place"}, ${textReviewCount} with text.` +
+    coverageNote(metadata) +
+    partialResultNote(metadata) +
+    " Read the texts with get_google_reviews_batch.";
+  const structuredContent = {
+    ...base,
     message,
-    nextPollSeconds: job.status === "done" || job.status === "failed" ? 0 : 10,
-    elapsedMs: elapsedMs(job),
-    log: job.log.slice(-20),
+    placeName: metadata.placeName || null,
+    overallRating: numberOrNull(metadata.overallRating),
+    ratingTrend: String(metadata.ratingComparison?.direction || "unknown"),
+    stats: summarizeReviews(reviews),
+    isPartial: Boolean(metadata.isPartial),
+    textReviewCount,
+  };
+  if (metadata.extendedBeyondMonths) {
+    structuredContent.recentStats = summarizeReviews(reviews.filter((review) => review.isWithinRange !== false));
+  }
+  return toolResponse(structuredContent, message);
+}
+
+function describeProgress(job) {
+  if (job.status === "queued") {
+    return "Queued: another scrape is running.";
+  }
+
+  const loaded = job.log.findLast((line) => line.startsWith("Scroll "))?.match(/(\d+) reviews loaded/)?.[1];
+  return loaded ? `Running: ${loaded} reviews loaded so far.` : "Running.";
+}
+
+function readResult(job) {
+  return {
+    metadata: job.result.metadata || {},
+    reviews: Array.isArray(job.result.reviews) ? job.result.reviews : [],
   };
 }
 
-function startJobResponse(job) {
-  const message =
-    job.status === "done"
-      ? `Scrape job ${job.id} is already done. For large places, call get_google_reviews_batch with this jobId to retrieve reviews in batches.`
-      : `Scrape job ${job.id} is ${job.status}. Wait 10 seconds, then call get_google_reviews_scrape_status with this same jobId. Do not start another job for the same URL unless this job fails.`;
-  const structuredContent = baseJobContent(job, message);
+function coverageNote(metadata) {
+  const { oldestDate, oldestDateText, oldestDateIsYearOnly, newestDate } = metadata.coverage || {};
+  if (!oldestDate || !newestDate) {
+    return "";
+  }
 
-  return {
-    structuredContent,
-    content: [{ type: "text", text: message }],
-  };
+  const extended = metadata.extendedBeyondMonths
+    ? ` The last ${metadata.months} months had fewer than ${metadata.minReviews} reviews, so older ones were added. recentStats covers only those ${metadata.months} months. Weigh recent reviews more.`
+    : "";
+  const yearOnly = oldestDateIsYearOnly
+    ? ` Google dates the oldest ones only as "${oldestDateText}", so they may be up to a year older than ${oldestDate}. Say so instead of giving an exact start date.`
+    : "";
+  return ` Reviews cover about ${oldestDate} to ${newestDate}.${yearOnly}${extended}`;
 }
 
-function resultJobResponse(job) {
-  if (job.status === "done") {
-    const structured = toStructuredContent(job.result);
-    const message = `Scraped ${structured.summary.reviewCount} reviews for ${structured.summary.placeName || "the place"}.`;
-    const structuredContent = {
-      ...baseJobContent(job, message),
-      ...structured,
-    };
-
-    return {
-      structuredContent,
-      content: [
-        {
-          type: "text",
-          text:
-            `${message} ` +
-            "Use the structured review JSON to summarize positives, negatives, food/service risks, rating trend, and notable low-score themes.",
-        },
-      ],
-    };
+function partialResultNote(metadata) {
+  if (!metadata.isPartial) {
+    return "";
   }
 
-  if (job.status === "failed") {
-    const message = job.error || "Scrape job failed.";
-    return {
-      structuredContent: baseJobContent(job, message),
-      content: [{ type: "text", text: message }],
-      isError: true,
-    };
-  }
-
-  const message =
-    `Scrape job ${job.id} is ${job.status}. ` +
-    "Do not call start_google_reviews_scrape again. Wait 10 seconds, then call get_google_reviews_scrape_result with this same jobId.";
-  return {
-    structuredContent: baseJobContent(job, message),
-    content: [{ type: "text", text: message }],
-  };
-}
-
-function statusJobResponse(job) {
-  if (job.status === "done") {
-    const structured = toStructuredContent(job.result);
-    const batchSize = 200;
-    const totalReviews = structured.reviews.length;
-    const totalBatches = Math.max(1, Math.ceil(totalReviews / batchSize));
-    const message =
-      `Scrape job ${job.id} is done with ${totalReviews} reviews for ${structured.summary.placeName || "the place"}. ` +
-      "For large review sets, call get_google_reviews_batch instead of get_google_reviews_scrape_result.";
-    const structuredContent = {
-      ...baseJobContent(job, message),
-      metadata: structured.metadata,
-      summary: structured.summary,
-      batchPlan: {
-        recommendedOrder: "oldest-first",
-        recommendedBatchSize: batchSize,
-        totalReviews,
-        totalBatches,
-        nextTool: "get_google_reviews_batch",
-      },
-    };
-
-    return {
-      structuredContent,
-      content: [{ type: "text", text: message }],
-    };
-  }
-
-  if (job.status === "failed") {
-    const message = job.error || "Scrape job failed.";
-    return {
-      structuredContent: baseJobContent(job, message),
-      content: [{ type: "text", text: message }],
-      isError: true,
-    };
-  }
-
-  const message =
-    `Scrape job ${job.id} is ${job.status}. ` +
-    "Do not call start_google_reviews_scrape again. Wait 10 seconds, then call get_google_reviews_scrape_status with this same jobId.";
-  return {
-    structuredContent: baseJobContent(job, message),
-    content: [{ type: "text", text: message }],
-  };
+  const reason =
+    metadata.sortedByNewest === false
+      ? "reviews could not be sorted by newest, often because the browser profile is signed out of Google"
+      : `scraping stopped at the ${metadata.stopReason === "time-limit" ? "time limit" : "scroll limit"}`;
+  return ` PARTIAL RESULT: ${reason}, so reviews in the requested window may be missing. Say so in the final report.`;
 }
 
 function batchJobResponse(job, options) {
   if (job.status !== "done") {
-    throw new Error(
-      `Scrape job ${job.id} is ${job.status}. Wait 10 seconds, then call get_google_reviews_scrape_status before reading batches.`
-    );
+    throw new Error(`Job ${job.id} is ${job.status}. Call get_google_reviews_scrape_status until it is done.`);
   }
 
-  const structured = toStructuredContent(job.result, { sanitizeReviews: false });
-  const allReviews = filterBatchReviews(structured.reviews, options);
-  const orderedReviews = options.order === "oldest-first" ? [...allReviews].reverse() : [...allReviews];
-  const batchSize = Math.min(Math.max(Number(options.batchSize) || 200, 1), 200);
-  const totalBatches = Math.max(1, Math.ceil(orderedReviews.length / batchSize));
-  const batchIndex = Math.min(Math.max(Number(options.batchIndex) || 1, 1), totalBatches);
-  const offset = (batchIndex - 1) * batchSize;
-  const reviews = orderedReviews.slice(offset, offset + batchSize);
-  const batchStats = summarizeReviews(reviews);
-  const dateRange = reviewDateRange(reviews);
-  const responseReviews = sanitizeReviewsForResponse(reviews, offset);
-  const message =
-    `Returned batch ${batchIndex}/${totalBatches} with ${reviews.length} reviews ` +
-    `(${options.order}, ${orderedReviews.length} filtered reviews total).`;
+  const matching = filterBatchReviews(readResult(job).reviews, options);
+  const textReviews = matching.filter(hasText);
+  if (options.order === "oldest-first") {
+    textReviews.reverse();
+  }
 
-  return {
-    structuredContent: {
-      status: "done",
-      jobId: job.id,
-      message,
-      batch: {
-        index: batchIndex,
-        size: batchSize,
-        totalBatches,
-        order: options.order,
-        offset,
-        returnedCount: reviews.length,
-        totalFilteredReviews: orderedReviews.length,
-        hasPreviousBatch: batchIndex > 1,
-        hasNextBatch: batchIndex < totalBatches,
-        dateRange,
-      },
-      filters: {
-        ratings: Array.isArray(options.ratings) && options.ratings.length > 0 ? options.ratings : null,
-        minLikeCount: Number.isFinite(options.minLikeCount) ? options.minLikeCount : null,
-      },
-      batchStats,
-      reviews: responseReviews,
+  const totalBatches = Math.max(1, Math.ceil(textReviews.length / options.batchSize));
+  const batchIndex = Math.min(options.batchIndex, totalBatches);
+  const offset = (batchIndex - 1) * options.batchSize;
+  const reviews = textReviews.slice(offset, offset + options.batchSize).map(formatReview);
+
+  return toolResponse(
+    {
+      batchIndex,
+      totalBatches,
+      hasNextBatch: batchIndex < totalBatches,
+      textReviewCount: textReviews.length,
+      withoutTextCount: matching.length - textReviews.length,
+      reviews,
     },
-    content: [
-      {
-        type: "text",
-        text:
-          `${message} Create internal notes for this batch, preserve representative evidence, ` +
-          "then request the next batch if hasNextBatch=true.",
-      },
-    ],
-  };
+    `Batch ${batchIndex} of ${totalBatches}: ${reviews.length} reviews, ${options.order}.`
+  );
+}
+
+function hasText(review) {
+  return Boolean(String(review.text || "").trim());
+}
+
+// Only the rating, date, likes and text are sent, so reviewer names and ids never leave the server.
+function formatReview(review) {
+  const likes = reviewLikeCount(review);
+  const rating = Number.isFinite(review.rating) ? `${review.rating}★` : "?★";
+  return `${rating} ${formatReviewDate(review)}${likes > 0 ? ` 讚 ${likes}` : ""}: ${redactEmails(String(review.text).trim())}`;
+}
+
+// Google gives older reviews only a relative month or year, so do not show a precise day for them.
+function formatReviewDate({ date, dateConfidence, dateText }) {
+  if (date && (dateConfidence === "day" || dateConfidence === "week")) {
+    return date;
+  }
+  if (date && dateConfidence === "month") {
+    return date.slice(0, 7);
+  }
+  return String(dateText || "?").replace(/^(上次編輯：|已編輯|Edited)\s*/i, "");
 }
 
 function filterBatchReviews(reviews, options) {
@@ -844,10 +692,9 @@ function summarizeReviews(reviews) {
   let ratingTotal = 0;
   let ratedCount = 0;
   let lowScoreCount = 0;
-  let highInteractionCount = 0;
 
   for (const review of reviews) {
-    const rating = Number(review.rating);
+    const { rating } = review;
     if (Number.isFinite(rating)) {
       const key = String(rating);
       ratingCounts[key] = (ratingCounts[key] || 0) + 1;
@@ -859,18 +706,14 @@ function summarizeReviews(reviews) {
     } else {
       ratingCounts.unknown = (ratingCounts.unknown || 0) + 1;
     }
-
-    if (reviewLikeCount(review) >= 2) {
-      highInteractionCount += 1;
-    }
   }
 
   return {
     reviewCount: reviews.length,
-    averageRating: ratedCount > 0 ? ratingTotal / ratedCount : null,
+    averageRating: ratedCount > 0 ? Math.round((ratingTotal / ratedCount) * 100) / 100 : null,
     lowScoreCount,
+    lowScorePercent: ratedCount > 0 ? Math.round((lowScoreCount / ratedCount) * 1000) / 10 : null,
     ratingCounts,
-    highInteractionCount,
   };
 }
 
@@ -878,66 +721,6 @@ function reviewLikeCount(review) {
   const value = review.likeCount ?? review.reactionCount ?? review.likes;
   const number = Number(value);
   return Number.isFinite(number) ? number : 0;
-}
-
-function reviewDateRange(reviews) {
-  const dates = reviews
-    .map((review) => String(review.date || "").trim())
-    .filter(Boolean)
-    .sort();
-
-  return {
-    oldest: dates[0] || null,
-    newest: dates[dates.length - 1] || null,
-  };
-}
-
-const REVIEW_PRIVATE_FIELDS = new Set([
-  "author",
-  "email",
-  "id",
-  "name",
-  "raw",
-  "reviewer",
-  "reviewerName",
-]);
-
-function sanitizeReviewsForResponse(reviews, offset = 0) {
-  return reviews.map((review, index) => {
-    const sanitized = {
-      reviewNumber: offset + index + 1,
-    };
-
-    for (const [key, value] of Object.entries(review || {})) {
-      if (REVIEW_PRIVATE_FIELDS.has(key)) {
-        continue;
-      }
-
-      sanitized[key] = sanitizeValueForResponse(value);
-    }
-
-    return sanitized;
-  });
-}
-
-function sanitizeValueForResponse(value) {
-  if (typeof value === "string") {
-    return redactEmails(value);
-  }
-
-  if (Array.isArray(value)) {
-    return value.map(sanitizeValueForResponse);
-  }
-
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([key]) => !REVIEW_PRIVATE_FIELDS.has(key))
-        .map(([key, nestedValue]) => [key, sanitizeValueForResponse(nestedValue)])
-    );
-  }
-
-  return value;
 }
 
 function redactEmails(value) {
@@ -965,27 +748,6 @@ function appendLog(log, chunk) {
 
 function lastLogLines(log) {
   return log.slice(-12).join(" ");
-}
-
-function toStructuredContent(data, { sanitizeReviews = true } = {}) {
-  const metadata = data.metadata || {};
-  const summary = metadata.summary || {};
-  const ratingComparison = metadata.ratingComparison || {};
-  const reviews = Array.isArray(data.reviews) ? data.reviews : [];
-
-  return {
-    metadata,
-    reviews: sanitizeReviews ? sanitizeReviewsForResponse(reviews) : reviews,
-    summary: {
-      placeName: metadata.placeName || null,
-      overallRating: numberOrNull(metadata.overallRating),
-      recentAverageRating: numberOrNull(summary.averageRating),
-      reviewCount: Number(summary.reviewCount ?? metadata.reviewCount ?? 0),
-      lowScoreCount: Number(summary.lowScoreCount ?? 0),
-      ratingTrend: String(ratingComparison.direction || "unknown"),
-      ratingCounts: summary.ratingCounts || {},
-    },
-  };
 }
 
 function numberOrNull(value) {

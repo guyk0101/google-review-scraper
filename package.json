@@ -9,6 +9,7 @@
     "mcp": "node mcp-server.mjs",
     "compare": "node compare-reviews.js",
     "verify-fast": "node verify-fast.js",
+    "test": "node --test test/*.test.mjs",
     "install:browsers": "playwright install chromium"
   },
   "dependencies": {

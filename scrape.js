@@ -3,14 +3,18 @@ const path = require("path");
 
 const DEFAULT_LOCALE = "zh-TW";
 const DEFAULT_MAX_SCROLLS = 120;
+const DEFAULT_MAX_MONTHS = 24;
 const DEFAULT_OUTPUT_DIR = "output";
 const DEFAULT_REVIEW_RETRIES = 1;
 const DEFAULT_PAGE_SETTLE_MS = 2000;
 const DEFAULT_SCROLL_DELAY_MS = 2000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_STALE_SCROLL_LIMIT = 4;
-const DEFAULT_SCROLL_STEP_MULTIPLIER = 1.6;
+const DEFAULT_SCROLL_STEP_MULTIPLIER = 0;
+const EXPAND_CLICK_GAP_MS = 20;
+const FINAL_EXPAND_LIMIT_MS = 15000;
 const DEFAULT_RANGE_STOP_TAIL_COUNT = 4;
+const RANGE_STOP_OUT_OF_ORDER_RATIO = 0.1;
 const REVIEW_CARD_SELECTOR = "div.jftiEf, div[data-review-id]";
 const PROFILE_LOCK_FILES = [
   "SingletonCookie",
@@ -36,6 +40,8 @@ function parseArgs(argv) {
   const options = {
     url: process.env.GOOGLE_MAPS_URL || "",
     months: Number(process.env.REVIEW_MONTHS || 6),
+    minReviews: Number(process.env.MIN_REVIEWS || 0),
+    maxMonths: Number(process.env.MAX_MONTHS || DEFAULT_MAX_MONTHS),
     maxScrolls: Number(process.env.MAX_SCROLLS || DEFAULT_MAX_SCROLLS),
     outputDir: process.env.OUTPUT_DIR || DEFAULT_OUTPUT_DIR,
     reviewRetries: Number(process.env.REVIEW_RETRIES || DEFAULT_REVIEW_RETRIES),
@@ -46,6 +52,7 @@ function parseArgs(argv) {
     staleScrollLimit: Number(process.env.STALE_SCROLL_LIMIT || DEFAULT_STALE_SCROLL_LIMIT),
     scrollStepMultiplier: Number(process.env.SCROLL_STEP_MULTIPLIER || DEFAULT_SCROLL_STEP_MULTIPLIER),
     rangeStopTailCount: Number(process.env.RANGE_STOP_TAIL_COUNT || DEFAULT_RANGE_STOP_TAIL_COUNT),
+    maxRuntimeMs: Number(process.env.MAX_RUNTIME_MS || 0),
     locale: process.env.LOCALE || DEFAULT_LOCALE,
     timezone: process.env.TIMEZONE || "",
     viewportWidth: Number(process.env.VIEWPORT_WIDTH || 1440),
@@ -71,6 +78,12 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === "--months" && next) {
       options.months = Number(next);
+      i += 1;
+    } else if (arg === "--min-reviews" && next) {
+      options.minReviews = Number(next);
+      i += 1;
+    } else if (arg === "--max-months" && next) {
+      options.maxMonths = Number(next);
       i += 1;
     } else if (arg === "--max-scrolls" && next) {
       options.maxScrolls = Number(next);
@@ -98,6 +111,9 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === "--scroll-step-multiplier" && next) {
       options.scrollStepMultiplier = Number(next);
+      i += 1;
+    } else if (arg === "--max-runtime-ms" && next) {
+      options.maxRuntimeMs = Number(next);
       i += 1;
     } else if (arg === "--locale" && next) {
       options.locale = next;
@@ -141,7 +157,7 @@ function parseArgs(argv) {
       options.scrollDelayMs = 1800;
       options.pollIntervalMs = 80;
       options.staleScrollLimit = 4;
-      options.scrollStepMultiplier = 2.2;
+      options.scrollStepMultiplier = 0;
     } else if (arg === "--help" || arg === "-h") {
       printHelp();
       process.exit(0);
@@ -154,6 +170,14 @@ function parseArgs(argv) {
 
   if (!Number.isFinite(options.months) || options.months <= 0) {
     throw new Error("--months must be a positive number");
+  }
+
+  if (!Number.isFinite(options.minReviews) || options.minReviews < 0) {
+    throw new Error("--min-reviews must be zero or a positive number");
+  }
+
+  if (!Number.isFinite(options.maxMonths) || options.maxMonths <= 0) {
+    throw new Error("--max-months must be a positive number");
   }
 
   if (!Number.isFinite(options.maxScrolls) || options.maxScrolls <= 0) {
@@ -188,8 +212,12 @@ function parseArgs(argv) {
     throw new Error("RANGE_STOP_TAIL_COUNT must be a positive number");
   }
 
-  if (!Number.isFinite(options.scrollStepMultiplier) || options.scrollStepMultiplier <= 0) {
-    throw new Error("--scroll-step-multiplier must be a positive number");
+  if (!Number.isFinite(options.maxRuntimeMs) || options.maxRuntimeMs < 0) {
+    throw new Error("--max-runtime-ms must be zero or a positive number");
+  }
+
+  if (!Number.isFinite(options.scrollStepMultiplier) || options.scrollStepMultiplier < 0) {
+    throw new Error("--scroll-step-multiplier must be zero or a positive number");
   }
 
   if (!Number.isFinite(options.viewportWidth) || options.viewportWidth <= 0) {
@@ -210,6 +238,8 @@ Usage:
 
 Options:
   --months <number>         Recent-review window in months. Default: 6
+  --min-reviews <number>    If the window has fewer reviews, continue into older ones. Default: 0 (off)
+  --max-months <number>     Oldest reviews --min-reviews may add, in months. Default: 24
   --max-scrolls <number>    Safety limit for review-feed scrolling. Default: 120
   --output-dir <path>       Directory for reviews.json and optional debug artifacts
   --review-retries <number> Reload and retry when reviews are empty/limited. Default: 1
@@ -219,8 +249,9 @@ Options:
   --load-wait-mode <mode>   Wait mode after scrolling: legacy or stable. Default: legacy
   --poll-interval-ms <number> Adaptive wait polling interval. Default: 100
   --stale-scroll-limit <n>  Stop after this many unchanged scrolls. Default: 4
-  --scroll-step-multiplier <n> Scroll distance multiplier. Default: 1.6
-  --fast                    Shortcut: lower delay, fewer stale checks, larger scrolls
+  --scroll-step-multiplier <n> Scroll distance in feed heights. Default: 0 (jump to the end)
+  --max-runtime-ms <number> Stop scrolling after this run time and save what was loaded. Default: 0 (off)
+  --fast                    Shortcut: lower delay, fewer stale checks, jump to the end
   --locale <locale>         Browser locale. Default: zh-TW
   --timezone <timezone>     Browser timezone, e.g. Asia/Taipei
   --viewport-width <number> Browser viewport width. Default: 1440
@@ -606,24 +637,59 @@ async function sortNewest(page) {
   return false;
 }
 
-async function expandVisibleReviews(page) {
-  await page.evaluate((reviewSelector) => {
-    const cards = Array.from(document.querySelectorAll(reviewSelector));
-    for (const card of cards) {
-      for (const button of Array.from(card.querySelectorAll("button"))) {
-        const text = (button.textContent || "").trim();
-        const label = button.getAttribute("aria-label") || "";
-        if (/更多|顯示更多|More/i.test(text) || /更多|More/i.test(label)) {
+// Google Maps drops most clicks fired in one burst, so click one button at a time and yield between them.
+// Each click makes Maps lay out the whole feed again, so a pass gets slow on long feeds: hence timeLimitMs.
+async function expandReviewTexts(page, timeLimitMs = FINAL_EXPAND_LIMIT_MS) {
+  return page.evaluate(
+    async ({ reviewSelector, gapMs, timeLimitMs }) => {
+      const deadline = performance.now() + timeLimitMs;
+      const isExpandButton = (button) =>
+        [button.textContent, button.getAttribute("aria-label")].some((label) =>
+          /^(更多|顯示更多|查看更多|More|See more)$/i.test((label || "").trim())
+        );
+      const findButtons = () =>
+        Array.from(
+          new Set(
+            Array.from(document.querySelectorAll(reviewSelector)).flatMap((card) =>
+              Array.from(card.querySelectorAll("button")).filter(isExpandButton)
+            )
+          )
+        );
+
+      for (const button of findButtons()) {
+        if (performance.now() >= deadline) {
+          break;
+        }
+        if (button.isConnected) {
           button.click();
+          await new Promise((resolve) => setTimeout(resolve, gapMs));
         }
       }
-    }
-  }, REVIEW_CARD_SELECTOR);
+
+      return findButtons().length;
+    },
+    { reviewSelector: REVIEW_CARD_SELECTOR, gapMs: EXPAND_CLICK_GAP_MS, timeLimitMs }
+  );
+}
+
+async function expandRemainingReviewTexts(page) {
+  const deadline = Date.now() + FINAL_EXPAND_LIMIT_MS;
+  let remaining = await expandReviewTexts(page);
+  let unchangedPasses = 0;
+
+  while (remaining > 0 && unchangedPasses < 3 && Date.now() < deadline) {
+    await page.waitForTimeout(200);
+    const next = await expandReviewTexts(page, Math.max(0, deadline - Date.now()));
+    unchangedPasses = next < remaining ? 0 : unchangedPasses + 1;
+    remaining = next;
+  }
+
+  if (remaining > 0) {
+    console.log(`${remaining} review texts could not be fully expanded.`);
+  }
 }
 
 async function extractReviews(page) {
-  await expandVisibleReviews(page);
-
   return page.$$eval(REVIEW_CARD_SELECTOR, (nodes) => {
     return nodes.map((node) => {
       const textOf = (selector) => node.querySelector(selector)?.textContent?.trim() || "";
@@ -764,7 +830,7 @@ async function extractReviews(page) {
 }
 
 async function scrollReviewContainer(page, options) {
-  return page.evaluate(({ reviewSelector, scrollStepMultiplier }) => {
+  return page.evaluate(async ({ reviewSelector, scrollStepMultiplier }) => {
     const firstReview = document.querySelector(reviewSelector);
     const candidates = [];
 
@@ -795,7 +861,16 @@ async function scrollReviewContainer(page, options) {
     }
 
     const before = scroller.scrollTop;
-    scroller.scrollBy(0, Math.max(900, scroller.clientHeight * scrollStepMultiplier));
+    if (scrollStepMultiplier > 0) {
+      scroller.scrollBy(0, Math.max(900, scroller.clientHeight * scrollStepMultiplier));
+    } else {
+      if (scroller.scrollHeight - scroller.clientHeight - before < 2) {
+        // Already at the end: move away first so Maps sees a new scroll event.
+        scroller.scrollBy(0, -scroller.clientHeight);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      scroller.scrollTo(0, scroller.scrollHeight);
+    }
     return {
       scrolled: scroller.scrollTop !== before,
       target: "container",
@@ -968,16 +1043,23 @@ function normalizeReviews(reviews, cutoffDate, now = new Date()) {
     });
 }
 
-function shouldStopForRange(reviews, cutoffDate, options) {
+function shouldStopForRange(reviews, cutoffDate, options, { sortedByNewest = false, now = new Date() } = {}) {
+  // In relevance order, a few old reviews at the end say nothing about what comes next.
+  if (!sortedByNewest) {
+    return false;
+  }
+
+  // Parse every review against the same clock so equal relative dates stay equal.
   const datedReviews = reviews
-    .map((review) => parseReviewDate(review.dateText).date)
+    .map((review) => parseReviewDate(review.dateText, now).date)
     .filter(Boolean);
 
   if (datedReviews.length < options.rangeStopTailCount) {
     return false;
   }
 
-  if (!isNewestFirstSorted(datedReviews)) {
+  const allowedOutOfOrder = Math.floor(datedReviews.length * RANGE_STOP_OUT_OF_ORDER_RATIO);
+  if (countOutOfOrderDates(datedReviews) > allowedOutOfOrder) {
     return false;
   }
 
@@ -985,17 +1067,99 @@ function shouldStopForRange(reviews, cutoffDate, options) {
   return tail.every((date) => date < cutoffDate);
 }
 
-function isNewestFirstSorted(dates) {
-  for (let i = 1; i < dates.length; i += 1) {
-    if (dates[i] > dates[i - 1]) {
-      return false;
-    }
+// The window is always covered first. Older reviews are only added while there are fewer than minReviews.
+function getRangeStopReason(reviews, cutoffDate, options, context) {
+  if (!shouldStopForRange(reviews, cutoffDate, options, context)) {
+    return "";
   }
 
-  return true;
+  if (!options.minReviews || reviewsSince(reviews, cutoffDate).length >= options.minReviews) {
+    return "range-reached";
+  }
+
+  const oldestCutoff = getOldestCutoff(cutoffDate, options);
+  if (reviewsSince(reviews, oldestCutoff).length >= options.minReviews) {
+    return "enough-reviews";
+  }
+
+  return shouldStopForRange(reviews, oldestCutoff, options, context) ? "max-months-reached" : "";
 }
 
-async function scrollReviews(page, options, cutoffDate) {
+function getOldestCutoff(cutoffDate, options) {
+  // Google shows "2 years ago" for anything from two to three years old. The extra day leaves those out.
+  const oldest = subtractMonths(new Date(), options.maxMonths);
+  oldest.setDate(oldest.getDate() + 1);
+  return oldest < cutoffDate ? oldest : cutoffDate;
+}
+
+function reviewsSince(reviews, cutoffDate) {
+  return reviews.filter((review) => {
+    const { date } = parseReviewDate(review.dateText);
+    return !date || date >= cutoffDate;
+  });
+}
+
+function selectReviews(reviews, cutoffDate, options) {
+  const inWindow = reviews.filter((review) => review.isWithinRange !== false);
+  if (!options.minReviews || inWindow.length >= options.minReviews) {
+    return { reviews: inWindow, extended: false };
+  }
+
+  const selected = reviewsSince(reviews, getOldestCutoff(cutoffDate, options));
+  return { reviews: selected, extended: selected.length > inWindow.length };
+}
+
+function getCoverage(reviews, sortedByNewest) {
+  const dated = reviews.filter((review) => review.date);
+  const ordered = [...dated].sort((a, b) => a.date.localeCompare(b.date));
+  // In a newest-first feed, the last review shows how far back it goes better than one stray old date.
+  const oldest = sortedByNewest ? dated.at(-1) : ordered[0];
+  return {
+    oldestDate: oldest?.date || null,
+    oldestDateText: oldest?.dateText || null,
+    // Google shows only whole years for old reviews, so oldestDate can be up to a year too recent.
+    oldestDateIsYearOnly: oldest?.dateConfidence === "year",
+    newestDate: ordered.at(-1)?.date || null,
+  };
+}
+
+// Fewest dates to remove so the rest run newest to oldest (longest non-increasing subsequence).
+function countOutOfOrderDates(dates) {
+  const tails = [];
+  for (const date of dates) {
+    const time = date.getTime();
+    let low = 0;
+    let high = tails.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (tails[middle] >= time) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    tails[low] = time;
+  }
+
+  return dates.length - tails.length;
+}
+
+function hasReachedMaxRuntime(options) {
+  return options.maxRuntimeMs > 0 && process.uptime() * 1000 >= options.maxRuntimeMs;
+}
+
+async function scrollReviews(page, options, cutoffDate, sortedByNewest) {
+  const stopReason = await scrollUntilDone(page, options, cutoffDate, sortedByNewest);
+  await expandRemainingReviewTexts(page);
+  const reviews = normalizeReviews(await extractReviews(page), cutoffDate);
+  const windowCovered =
+    sortedByNewest &&
+    (!["time-limit", "max-scrolls"].includes(stopReason) ||
+      shouldStopForRange(reviews, cutoffDate, options, { sortedByNewest }));
+  return { reviews, stopReason, windowCovered };
+}
+
+async function scrollUntilDone(page, options, cutoffDate, sortedByNewest) {
   await page.locator(REVIEW_CARD_SELECTOR).first().waitFor({ timeout: 30000 });
 
   let previousCount = 0;
@@ -1004,15 +1168,16 @@ async function scrollReviews(page, options, cutoffDate) {
   let normalized = [];
 
   for (let i = 0; i < options.maxScrolls; i += 1) {
+    await expandReviewTexts(page);
     const extracted = await extractReviews(page);
     const currentCardCount = extracted.length;
-    const previousFeedState = await getReviewFeedState(page);
     normalized = normalizeReviews(extracted, cutoffDate);
     console.log(`Scroll ${i + 1}/${options.maxScrolls}: ${normalized.length} reviews loaded`);
 
-    if (shouldStopForRange(normalized, cutoffDate, options)) {
-      console.log("Reached reviews older than the requested window.");
-      return normalized;
+    const rangeStopReason = getRangeStopReason(normalized, cutoffDate, options, { sortedByNewest });
+    if (rangeStopReason) {
+      console.log(`Covered the requested review range (${rangeStopReason}).`);
+      return rangeStopReason;
     }
 
     if (normalized.length === previousCount && currentCardCount === previousCardCount) {
@@ -1025,9 +1190,15 @@ async function scrollReviews(page, options, cutoffDate) {
 
     if (staleScrolls >= options.staleScrollLimit) {
       console.log("No more reviews appeared after several scrolls.");
-      return normalized;
+      return "no-more-reviews";
     }
 
+    if (hasReachedMaxRuntime(options)) {
+      console.log("Reached the run time limit; keeping the reviews loaded so far.");
+      return "time-limit";
+    }
+
+    const previousFeedState = options.loadWaitMode === "legacy" ? null : await getReviewFeedState(page);
     await scrollReviewContainer(page, options);
     if (options.loadWaitMode === "legacy") {
       const loaded = await waitForReviewGrowthLegacy(page, currentCardCount, options);
@@ -1042,7 +1213,8 @@ async function scrollReviews(page, options, cutoffDate) {
     }
   }
 
-  return normalizeReviews(await extractReviews(page), cutoffDate);
+  normalized = normalizeReviews(await extractReviews(page), cutoffDate);
+  return getRangeStopReason(normalized, cutoffDate, options, { sortedByNewest }) || "max-scrolls";
 }
 
 async function waitForMapReady(page, options) {
@@ -1069,11 +1241,11 @@ async function collectReviewsWithRetry(page, options, cutoffDate) {
 
     try {
       await openReviews(page);
-      await sortNewest(page);
+      const sortedByNewest = await sortNewest(page);
 
-      const loadedReviews = await scrollReviews(page, options, cutoffDate);
-      if (loadedReviews.length > 0) {
-        return loadedReviews;
+      const collected = await scrollReviews(page, options, cutoffDate, sortedByNewest);
+      if (collected.reviews.length > 0) {
+        return { ...collected, sortedByNewest };
       }
 
       lastError = new Error("No reviews were loaded from the reviews panel.");
@@ -1253,8 +1425,13 @@ async function main() {
 
     const placeName = await extractPlaceName(page);
     const overallRating = await extractOverallRating(page, placeName);
-    const loadedReviews = await collectReviewsWithRetry(page, options, cutoffDate);
-    const filteredReviews = loadedReviews.filter((review) => review.isWithinRange !== false);
+    const {
+      reviews: loadedReviews,
+      stopReason,
+      sortedByNewest,
+      windowCovered,
+    } = await collectReviewsWithRetry(page, options, cutoffDate);
+    const { reviews: filteredReviews, extended } = selectReviews(loadedReviews, cutoffDate, options);
     const summary = buildSummary(filteredReviews);
 
     const metadata = {
@@ -1262,10 +1439,17 @@ async function main() {
       placeName,
       overallRating,
       months: options.months,
+      minReviews: options.minReviews,
+      maxMonths: options.maxMonths,
+      extendedBeyondMonths: extended,
+      coverage: getCoverage(filteredReviews, sortedByNewest),
       cutoffDate: dateToIsoDate(cutoffDate),
       scrapedAt: new Date().toISOString(),
       reviewCount: filteredReviews.length,
       loadedReviewCount: loadedReviews.length,
+      stopReason,
+      sortedByNewest,
+      isPartial: !windowCovered,
       summary,
       ratingComparison: buildRatingComparison(overallRating, summary.averageRating),
     };
@@ -1326,6 +1510,11 @@ if (require.main === module) {
 module.exports = {
   parseReviewDate,
   normalizeReviews,
+  shouldStopForRange,
+  getRangeStopReason,
+  selectReviews,
+  getCoverage,
+  scrollReviews,
   buildSummary,
   extractPlaceName,
   extractOverallRating,
